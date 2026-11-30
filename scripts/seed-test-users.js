@@ -28,12 +28,12 @@
  *   - user.email LIKE 'areeya%@ivalu8.com'
  *
  * Usage (from repo root):
- *   DB_HOST=couponbook-instance-1.ch2ctwanaaas.us-east-1.rds.amazonaws.com \
+ *   DB_HOST=<DB_HOST> \
  *   DB_PORT=5432 \
- *   DB_USER=couponadmin \
- *   DB_PASS='starfish*73T93' \
- *   DB_NAME=vivaspot \
- *   COGNITO_USER_POOL_ID=us-east-1_O1hbHZsSq \
+ *   DB_USER=<DB_USER> \
+ *   DB_PASS='<DB_PASS>' \
+ *   DB_NAME=<DB_NAME> \
+ *   COGNITO_USER_POOL_ID=<COGNITO_USER_POOL_ID> \
  *   AWS_REGION=us-east-1 \
  *   node scripts/seed-test-users.js
  *
