@@ -20,6 +20,10 @@ import { serverBaseUrl } from '../utils/appUrl.js';
 export const EVENT_REFUND_POLICY_VERSION = 'event-refunds-v2';
 export const PAID_EVENT_TERMS_VERSION = 'paid-events-v1';
 
+// Unpaid ticket checkouts hold seats; keep the hold short. Stripe requires
+// expires_at to be at least 30 minutes after session creation.
+export const CHECKOUT_SESSION_TTL_MINUTES = 35;
+
 export function paidEventPaymentsEnabled() {
   return process.env.ENABLE_PAID_EVENT_PAYMENTS === 'true';
 }
@@ -379,13 +383,20 @@ export async function createPaidEventOrder({
   // total, the guest decides whether to spend it. useCredit === null means
   // the client hasn't asked them yet — return the decision request WITHOUT
   // creating an order, so the frontend can prompt and resubmit.
-  const applicableCredit = await findApplicableEventCredit({
-    database,
-    merchantId: eventRow.merchantId,
-    userId: dbUser?.id || null,
-    guestEmail: customerEmail,
-    minAmountCents: amountCents,
-  });
+  //
+  // Credits are only looked up for the signed-in account (by user id, or by
+  // the account's own email for credits issued to a guest checkout). A typed
+  // guest_email is never trusted: anonymous callers can neither spend nor
+  // discover someone else's credit.
+  const applicableCredit = dbUser?.id
+    ? await findApplicableEventCredit({
+        database,
+        merchantId: eventRow.merchantId,
+        userId: dbUser.id,
+        guestEmail: dbUser.email || null,
+        minAmountCents: amountCents,
+      })
+    : null;
 
   if (applicableCredit && useCredit === null) {
     return {
@@ -487,6 +498,7 @@ export async function createPaidEventOrder({
 
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
+      expires_at: Math.floor(Date.now() / 1000) + CHECKOUT_SESSION_TTL_MINUTES * 60,
       success_url: successUrl,
       cancel_url: cancelUrl,
       customer_email: customerEmail || undefined,
@@ -632,6 +644,10 @@ async function finalizeConfirmedEventOrder({
       .where(eq(eventRsvp.id, rsvpId));
   }
 
+  // checkout.session.completed and payment_intent.succeeded both arrive for
+  // every ticket (and Stripe may retry either). Only the delivery that links
+  // the RSVP to a still-unlinked order wins; a loser removes its duplicate
+  // RSVP and skips the confirmation email.
   const [updatedOrder] = await database
     .update(eventOrder)
     .set({
@@ -642,8 +658,23 @@ async function finalizeConfirmedEventOrder({
       stripeCustomerId: stripeCustomerId || order.stripeCustomerId,
       updatedAt: nowIso(),
     })
-    .where(eq(eventOrder.id, order.id))
+    .where(and(
+      eq(eventOrder.id, order.id),
+      order.rsvpId ? eq(eventOrder.rsvpId, order.rsvpId) : isNull(eventOrder.rsvpId),
+    ))
     .returning();
+
+  if (!updatedOrder) {
+    if (!order.rsvpId) {
+      await database.delete(eventRsvp).where(eq(eventRsvp.id, rsvpId));
+    }
+    const [current] = await database
+      .select()
+      .from(eventOrder)
+      .where(eq(eventOrder.id, order.id))
+      .limit(1);
+    return current || order;
+  }
 
   let guestCancellationToken = null;
   if (!order.userId && order.guestEmail) {
@@ -701,7 +732,9 @@ export async function confirmPaidEventOrderFromPaymentIntent(paymentIntent, { da
 
 export async function confirmPaidEventOrderFromCheckoutSession(session, { database = defaultDb } = {}) {
   if (session?.metadata?.payment_type !== 'event_ticket') return null;
-  if (session.payment_status && session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required') {
+  // Only confirm once money has moved. Delayed payment methods complete the
+  // session as 'unpaid' and send checkout.session.async_payment_succeeded later.
+  if (session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required') {
     return null;
   }
 
@@ -1019,7 +1052,10 @@ export async function createEventRefundForOrder({
   if (order.stripeChargeId) refundArgs.charge = order.stripeChargeId;
   else refundArgs.payment_intent = order.stripePaymentIntentId;
 
-  const stripeRefund = await stripe.refunds.create(refundArgs);
+  // Same order + same already-refunded amount → same key, so a duplicate
+  // request (double click, concurrent cancel, retry) can never refund twice.
+  const idempotencyKey = `event-order-refund:${order.id}:${Number(order.refundedAmountCents || 0)}`;
+  const stripeRefund = await stripe.refunds.create(refundArgs, { idempotencyKey });
   const refundStatus = stripeRefund.status === 'succeeded'
     ? 'succeeded'
     : stripeRefund.status === 'failed'
@@ -1118,10 +1154,19 @@ export async function cancelRsvpWithRefund({
 }) {
   const wasConfirmed = rsvp.status === 'going' || rsvp.status === 'checked_in';
   const now = nowIso();
-  await database
+  // Conditional claim: only one concurrent cancel can flip a live RSVP, so
+  // only one of them goes on to refund / issue a credit.
+  const [claimedRsvp] = await database
     .update(eventRsvp)
     .set({ status: 'cancelled', deletedAt: now, updatedAt: now })
-    .where(eq(eventRsvp.id, rsvp.id));
+    .where(and(eq(eventRsvp.id, rsvp.id), isNull(eventRsvp.deletedAt)))
+    .returning();
+  if (!claimedRsvp) {
+    const error = new Error('This RSVP has already been cancelled');
+    error.status = 409;
+    error.code = 'RSVP_ALREADY_CANCELLED';
+    throw error;
+  }
 
   let refund = null;
   let refundQuote = null;
@@ -1152,7 +1197,7 @@ export async function cancelRsvpWithRefund({
       ? (refundQuote.creditAmountCents || 0)
       : 0;
 
-    await database
+    const [claimedOrder] = await database
       .update(eventOrder)
       .set({
         status: cashRefundCents > 0 ? order.status : 'cancelled',
@@ -1161,7 +1206,14 @@ export async function cancelRsvpWithRefund({
         cancelledAt: now,
         updatedAt: now,
       })
-      .where(eq(eventOrder.id, order.id));
+      .where(and(eq(eventOrder.id, order.id), eq(eventOrder.status, 'paid'), isNull(eventOrder.cancelledAt)))
+      .returning();
+    if (!claimedOrder) {
+      const error = new Error('This order has already been cancelled');
+      error.status = 409;
+      error.code = 'ORDER_ALREADY_CANCELLED';
+      throw error;
+    }
 
     refund = await createEventRefundForOrder({
       database,

@@ -8,6 +8,7 @@ import { optional as optionalAuth } from '../middleware/auth.js';
 import { resolveLocalUser, canManageEvent, canViewEventStats, hasEntitlement } from '../authz/index.js';
 import QRCode from 'qrcode';
 import {
+  CHECKOUT_SESSION_TTL_MINUTES,
   assertMerchantPaidEventReady,
   buildCheckinUrl,
   buildTicketReference,
@@ -26,6 +27,61 @@ import { buildEventIcs } from '../utils/icsBuilder.js';
 import { resolveBaseUrl } from '../utils/appUrl.js';
 
 const router = express.Router();
+
+// Unpaid Checkout Sessions hold seats only for this long. Checkout Sessions are
+// created with a matching expires_at (see CHECKOUT_SESSION_TTL_MINUTES in
+// eventPaymentService), plus a small grace period for the expiry webhook.
+const PENDING_HOLD_MINUTES = CHECKOUT_SESSION_TTL_MINUTES + 5;
+
+// Best-effort throttling for anonymous (guest) RSVPs. The per-IP counter is
+// in-memory, so on serverless it is per warm instance; the per-email check
+// is backed by the database.
+const GUEST_RSVP_WINDOW_MS = 10 * 60 * 1000;
+const GUEST_RSVP_MAX_PER_IP_PER_EVENT = 5;
+const GUEST_RSVP_MAX_PER_EMAIL = 5;
+const guestRsvpAttempts = new Map();
+
+function clientIp(req) {
+  const forwarded = req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '';
+  return String(forwarded).split(',')[0].trim() || req.ip || 'unknown';
+}
+
+function recordGuestRsvpAttempt(key, now = Date.now()) {
+  const recent = (guestRsvpAttempts.get(key) || []).filter((t) => now - t < GUEST_RSVP_WINDOW_MS);
+  recent.push(now);
+  guestRsvpAttempts.set(key, recent);
+  if (guestRsvpAttempts.size > 10000) {
+    for (const [k, times] of guestRsvpAttempts) {
+      if (!times.some((t) => now - t < GUEST_RSVP_WINDOW_MS)) guestRsvpAttempts.delete(k);
+    }
+  }
+  return recent.length;
+}
+
+async function countRecentGuestActivityByEmail(email) {
+  const windowMinutes = GUEST_RSVP_WINDOW_MS / 60000;
+  const [orders] = await db
+    .select({ count: sql`COUNT(*)` })
+    .from(eventOrder)
+    .where(and(
+      isNull(eventOrder.userId),
+      sql`LOWER(${eventOrder.guestEmail}) = LOWER(${email})`,
+      sql`${eventOrder.createdAt} > NOW() - make_interval(mins => ${windowMinutes})`,
+    ));
+  const [rsvps] = await db
+    .select({ count: sql`COUNT(*)` })
+    .from(eventRsvp)
+    .where(and(
+      isNull(eventRsvp.userId),
+      sql`LOWER(${eventRsvp.guestEmail}) = LOWER(${email})`,
+      sql`${eventRsvp.createdAt} > NOW() - make_interval(mins => ${windowMinutes})`,
+    ));
+  return Number(orders?.count || 0) + Number(rsvps?.count || 0);
+}
+
+function isAlreadyCancelledError(err) {
+  return err?.code === 'RSVP_ALREADY_CANCELLED' || err?.code === 'ORDER_ALREADY_CANCELLED';
+}
 
 // ────────────────────────────────────────────────────────────────
 // Public reads (no auth required)
@@ -729,7 +785,24 @@ router.post('/:id/cancel', auth(), resolveLocalUser, async (req, res, next) => {
       .from(eventOrder)
       .where(and(eq(eventOrder.eventId, eventId), eq(eventOrder.status, 'paid'), isNull(eventOrder.rsvpId)));
 
-    for (const order of paidOrdersWithoutRsvps) {
+    for (const candidate of paidOrdersWithoutRsvps) {
+      // Conditional claim so a concurrent/double event cancel refunds once.
+      const [order] = await db
+        .update(eventOrder)
+        .set({
+          cancellationReason: 'event_cancelled',
+          cancellationRequestedAt: now,
+          cancelledAt: now,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(eventOrder.id, candidate.id),
+          eq(eventOrder.status, 'paid'),
+          isNull(eventOrder.rsvpId),
+          isNull(eventOrder.cancelledAt),
+        ))
+        .returning();
+      if (!order) continue;
       try {
         const amountCents = order.amountCents - Number(order.refundedAmountCents || 0);
         const refund = await createEventRefundForOrder({
@@ -799,7 +872,7 @@ router.post('/:id/rsvp', optionalAuth(), async (req, res, next) => {
     let dbUser = null;
     if (req.user?.sub) {
       const [tokenUser] = await db
-        .select({ id: user.id, role: user.role })
+        .select({ id: user.id, role: user.role, email: user.email })
         .from(user)
         .where(eq(user.cognitoSub, req.user.sub))
         .limit(1);
@@ -821,12 +894,26 @@ router.post('/:id/rsvp', optionalAuth(), async (req, res, next) => {
     }
 
     const { attendees = 1, guest_name, guest_email } = req.body;
-    const ticketCount = Number(attendees) || 1;
+    const ticketCount = Number(attendees);
+    const maxTickets = Number(foundEvent.maxTicketsPerGuest) > 0 ? Number(foundEvent.maxTicketsPerGuest) : null;
 
-    if (ticketCount > foundEvent.maxTicketsPerGuest) {
+    if (!Number.isInteger(ticketCount) || ticketCount < 1) {
+      return res.status(400).json({ error: 'attendees must be a whole number of at least 1' });
+    }
+    if (maxTickets !== null && ticketCount > maxTickets) {
       return res.status(400).json({
-        error: `Maximum ${foundEvent.maxTicketsPerGuest} ticket(s) per guest`,
+        error: `Maximum ${maxTickets} ticket(s) per guest`,
       });
+    }
+
+    if (!resolvedUserId) {
+      const ipAttempts = recordGuestRsvpAttempt(`${clientIp(req)}|${eventId}`);
+      if (ipAttempts > GUEST_RSVP_MAX_PER_IP_PER_EVENT) {
+        return res.status(429).json({ error: 'Too many RSVP attempts. Please wait a few minutes and try again.' });
+      }
+      if (guest_email && await countRecentGuestActivityByEmail(guest_email) >= GUEST_RSVP_MAX_PER_EMAIL) {
+        return res.status(429).json({ error: 'Too many RSVP attempts for this email. Please wait a few minutes and try again.' });
+      }
     }
 
     // Block duplicate RSVPs for authenticated users
@@ -870,7 +957,13 @@ router.post('/:id/rsvp', optionalAuth(), async (req, res, next) => {
     if (isPaidEvent) {
       const duplicateFilters = [
         eq(eventOrder.eventId, eventId),
-        sql`${eventOrder.status}::text IN ('pending_payment', 'paid')`,
+        or(
+          eq(eventOrder.status, 'paid'),
+          and(
+            eq(eventOrder.status, 'pending_payment'),
+            sql`${eventOrder.createdAt} > NOW() - make_interval(mins => ${PENDING_HOLD_MINUTES})`,
+          ),
+        ),
       ];
       if (resolvedUserId) {
         duplicateFilters.push(eq(eventOrder.userId, resolvedUserId));
@@ -907,7 +1000,12 @@ router.post('/:id/rsvp', optionalAuth(), async (req, res, next) => {
       const heldOrders = await db
         .select({ quantity: eventOrder.quantity })
         .from(eventOrder)
-        .where(and(eq(eventOrder.eventId, eventId), eq(eventOrder.status, 'pending_payment')));
+        .where(and(
+          eq(eventOrder.eventId, eventId),
+          eq(eventOrder.status, 'pending_payment'),
+          // Abandoned checkouts stop holding seats once their session expires.
+          sql`${eventOrder.createdAt} > NOW() - make_interval(mins => ${PENDING_HOLD_MINUTES})`,
+        ));
       heldPaidSeats = heldOrders.reduce((sum, row) => sum + Number(row.quantity || 0), 0);
     }
     const remaining = foundEvent.capacity > 0 ? foundEvent.capacity - confirmedCount - heldPaidSeats : Infinity;
@@ -1148,6 +1246,9 @@ router.post('/:id/rsvp/cancel-by-token', async (req, res, next) => {
       creditExpiresAt: result.credit?.expiresAt || null,
     });
   } catch (err) {
+    if (isAlreadyCancelledError(err)) {
+      return res.status(409).json({ error: err.message, code: err.code });
+    }
     next(err);
   }
 });
@@ -1314,6 +1415,9 @@ router.post('/:id/rsvp/:rsvpId/cancel', optionalAuth(), async (req, res, next) =
       creditExpiresAt: result.credit?.expiresAt || null,
     });
   } catch (err) {
+    if (isAlreadyCancelledError(err)) {
+      return res.status(409).json({ error: err.message, code: err.code });
+    }
     next(err);
   }
 });
