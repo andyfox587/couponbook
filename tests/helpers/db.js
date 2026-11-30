@@ -323,6 +323,22 @@ async function runMigrations(pg) {
   for (const stmt of stmts19) {
     try { await pg.exec(stmt); } catch (_) { /* continue */ }
   }
+
+  // Migrations 20+ are idempotent raw SQL (DO $$ blocks included), so run
+  // each file whole.
+  for (const file of [
+    '0020_add_event_credits.sql',
+    '0021_add_rsvp_ticket_codes.sql',
+  ]) {
+    await pg.exec(readFileSync(join(drizzleDir, file), 'utf-8'));
+  }
+
+  // Columns that are in schema.ts but were added to the live database by hand
+  // (no migration file), so the test database matches the schema.
+  await pg.exec(`
+    ALTER TABLE merchant ADD COLUMN IF NOT EXISTS background_image_url varchar(500);
+    ALTER TABLE merchant ADD COLUMN IF NOT EXISTS instagram_url varchar(500);
+  `);
 }
 
 /**
@@ -365,6 +381,7 @@ export async function resetTestDb() {
   // Delete all data from tables in reverse dependency order
   const tables = [
     'admin_audit_log',
+    'event_credit',
     'event_dispute',
     'event_guest_token',
     'event_refund',

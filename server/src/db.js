@@ -96,14 +96,59 @@ function resolveSsl() {
     }
   }
 
-  // 4) Dev-only escape hatch
+  // 4) Dev-only escape hatch: encrypted but unverified TLS. Honoured only for
+  // local development / tests, never in production or a Vercel deployment.
   if (process.env.PG_SSL_ALLOW_NO_CA === '1') {
-    console.warn('⚠️  PG_SSL_ALLOW_NO_CA=1 → allowing SSL without CA (dev only)');
-    return { rejectUnauthorized: false, minVersion: 'TLSv1.2', servername: process.env.DB_HOST || undefined };
+    if (isLocalDevRuntime()) {
+      console.warn('⚠️  PG_SSL_ALLOW_NO_CA=1 → allowing SSL without CA (dev only)');
+      return { rejectUnauthorized: false, minVersion: 'TLSv1.2', servername: process.env.DB_HOST || undefined };
+    }
+    console.error('❌ PG_SSL_ALLOW_NO_CA=1 is ignored outside development/test (NODE_ENV=development|test).');
   }
 
-  console.warn('⚠️  No CA found. Proceeding without SSL (not recommended).');
+  // Fail closed in production: never silently connect to the database
+  // without TLS. Provide a CA via PG_CA_CERT / PG_SSL_CA / PG_CA_FILE or ship
+  // one of the bundles listed above.
+  if (isProductionRuntime()) {
+    throw new Error(
+      'No database CA certificate found; refusing to connect without TLS in production. ' +
+      'Set PG_CA_CERT (inline PEM) or PG_CA_FILE, or include server/certs/us-east-1-bundle.pem.'
+    );
+  }
+
+  console.warn('⚠️  No CA found. Proceeding without SSL (non-production only).');
   return undefined;
+}
+
+function isProductionRuntime() {
+  return process.env.NODE_ENV === 'production'
+    || process.env.VERCEL_ENV === 'production'
+    || process.env.VERCEL_ENV === 'preview';
+}
+
+function isLocalDevRuntime() {
+  return !isProductionRuntime()
+    && !process.env.VERCEL_ENV
+    && (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test');
+}
+
+// node-postgres parses sslmode / sslrootcert / ssl=... out of the connection
+// string and lets them override the `ssl` object passed alongside it (e.g.
+// sslmode=require becomes rejectUnauthorized:false). Strip those params so the
+// TLS settings resolved above always apply.
+const SSL_URL_PARAMS = ['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'sslpassword', 'uselibpqcompat'];
+
+export function sanitizeDatabaseUrl(rawUrl) {
+  if (!rawUrl) return rawUrl;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    // Not a URL (e.g. a key=value DSN); pass it through unchanged.
+    return rawUrl;
+  }
+  for (const key of SSL_URL_PARAMS) url.searchParams.delete(key);
+  return url.toString();
 }
 
 

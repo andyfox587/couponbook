@@ -5,7 +5,6 @@ import jwkToPem from 'jwk-to-pem';
 import axios from 'axios';
 
 
-const clientId = process.env.COGNITO_CLIENT_ID; // ✅ add this
 // Normalize region to avoid hidden Unicode or whitespace issues
 const rawRegion  = process.env.AWS_REGION || 'us-east-1';
 // remove leading/trailing spaces and normalize common unicode dashes to '-'
@@ -27,6 +26,47 @@ async function getPems() {
   return pems;
 }
 
+// Allowed Cognito app client id(s), comma-separated in COGNITO_CLIENT_ID.
+// Read per call so tests / config reloads see the current value.
+function allowedClientIds() {
+  return String(process.env.COGNITO_CLIENT_ID || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+}
+
+let warnedNoClientId = false;
+
+/**
+ * Checks the Cognito-specific claims that jwt.verify can't: the token must be
+ * an access or ID token, issued to one of our app clients. Access tokens
+ * carry the app client in `client_id`; ID tokens carry it in `aud`.
+ * Returns an error message, or null when the claims are acceptable.
+ */
+export function checkCognitoClaims(payload) {
+  const tokenUse = payload?.token_use;
+  if (tokenUse !== 'access' && tokenUse !== 'id') {
+    return 'Invalid token_use';
+  }
+
+  const clientIds = allowedClientIds();
+  if (clientIds.length === 0) {
+    if (!warnedNoClientId) {
+      console.warn('⚠️  COGNITO_CLIENT_ID is not set; skipping app client check on tokens');
+      warnedNoClientId = true;
+    }
+    return null;
+  }
+
+  const tokenClient = tokenUse === 'access' ? payload.client_id : payload.aud;
+  if (!clientIds.includes(tokenClient)) {
+    return 'Token was not issued for this app';
+  }
+  return null;
+}
+
+const VERIFY_OPTIONS = () => ({ issuer, algorithms: ['RS256'] });
+
 export function required() {
   return verifyJwt();
 }
@@ -47,8 +87,8 @@ export function optional() {
       const pem = (await getPems())[decodedHead.header.kid];
       if (!pem) return next();
 
-      jwt.verify(token, pem, { issuer }, (err, payload) => {
-        if (!err) req.user = payload;
+      jwt.verify(token, pem, VERIFY_OPTIONS(), (err, payload) => {
+        if (!err && !checkCognitoClaims(payload)) req.user = payload;
         next();
       });
     } catch {
@@ -94,10 +134,16 @@ export default function verifyJwt() {
 
       } catch (e) { /* keep this silent */ }
 
-      jwt.verify(token, pem, { issuer }, (err, payload) => {
+      jwt.verify(token, pem, VERIFY_OPTIONS(), (err, payload) => {
         if (err) {
           console.error('❌ verify failed:', err.message);
           return res.status(401).json({ message: err.message });
+        }
+
+        const claimError = checkCognitoClaims(payload);
+        if (claimError) {
+          console.error('❌ claim check failed:', claimError);
+          return res.status(401).json({ message: claimError });
         }
 
         // Successful verify – minimal log

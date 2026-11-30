@@ -1,6 +1,6 @@
 // Auth middleware unit tests
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import auth from '../../../../server/src/middleware/auth.js';
+import auth, { checkCognitoClaims } from '../../../../server/src/middleware/auth.js';
 import { createMockRequest, createMockResponse, createMockNext } from '../../../helpers/mocks.js';
 import axios from 'axios';
 import jwt from 'jsonwebtoken';
@@ -80,7 +80,7 @@ describe('Auth Middleware', () => {
 
       // Mock jwt.verify to succeed
       vi.spyOn(jwt, 'verify').mockImplementation((token, pem, options, callback) => {
-        callback(null, { sub: 'test-sub', email: 'test@example.com' });
+        callback(null, { sub: 'test-sub', token_use: 'access', client_id: 'test-client' });
       });
 
       // Mock environment variables
@@ -226,6 +226,65 @@ describe('Auth Middleware', () => {
       // Second call should use cache (no axios.get call)
       await middleware(req, res, next);
       expect(axios.get).toHaveBeenCalledTimes(0); // Should not fetch again
+    });
+  });
+
+  describe('Verification options and Cognito claims', () => {
+    afterEach(() => {
+      delete process.env.COGNITO_CLIENT_ID;
+    });
+
+    it('pins the RS256 algorithm when verifying', async () => {
+      req.headers.authorization = 'Bearer some-token';
+      axios.get.mockResolvedValue({
+        data: { keys: [{ kid: 'test-kid', kty: 'RSA', use: 'sig', alg: 'RS256', n: 'n', e: 'AQAB' }] },
+      });
+      vi.spyOn(jwt, 'decode').mockReturnValue({ header: { kid: 'test-kid' }, payload: {} });
+      const verifySpy = vi.spyOn(jwt, 'verify').mockImplementation((token, pem, options, callback) => {
+        callback(null, { sub: 's', token_use: 'access', client_id: 'c' });
+      });
+
+      await auth()(req, res, next);
+
+      expect(verifySpy.mock.calls[0][2]).toEqual(expect.objectContaining({ algorithms: ['RS256'] }));
+    });
+
+    it('rejects tokens that are neither access nor ID tokens', () => {
+      expect(checkCognitoClaims({ sub: 's' })).toMatch(/token_use/);
+      expect(checkCognitoClaims({ sub: 's', token_use: 'refresh' })).toMatch(/token_use/);
+    });
+
+    it('checks client_id on access tokens and aud on ID tokens', () => {
+      process.env.COGNITO_CLIENT_ID = 'client-a, client-b';
+      expect(checkCognitoClaims({ token_use: 'access', client_id: 'client-a' })).toBeNull();
+      expect(checkCognitoClaims({ token_use: 'id', aud: 'client-b' })).toBeNull();
+      expect(checkCognitoClaims({ token_use: 'access', client_id: 'other' })).toMatch(/not issued/);
+      expect(checkCognitoClaims({ token_use: 'id', aud: 'other' })).toMatch(/not issued/);
+      // An ID token's aud must not be satisfied by a client_id claim and vice versa.
+      expect(checkCognitoClaims({ token_use: 'id', client_id: 'client-a' })).toMatch(/not issued/);
+    });
+
+    it('skips the app client check when COGNITO_CLIENT_ID is not configured', () => {
+      delete process.env.COGNITO_CLIENT_ID;
+      expect(checkCognitoClaims({ token_use: 'access', client_id: 'anything' })).toBeNull();
+    });
+
+    it('returns 401 when the token was issued to another app client', async () => {
+      process.env.COGNITO_CLIENT_ID = 'our-client';
+      req.headers.authorization = 'Bearer some-token';
+      axios.get.mockResolvedValue({
+        data: { keys: [{ kid: 'test-kid', kty: 'RSA', use: 'sig', alg: 'RS256', n: 'n', e: 'AQAB' }] },
+      });
+      vi.spyOn(jwt, 'decode').mockReturnValue({ header: { kid: 'test-kid' }, payload: {} });
+      const verifySpy = vi.spyOn(jwt, 'verify').mockImplementation((token, pem, options, callback) => {
+        callback(null, { sub: 's', token_use: 'access', client_id: 'someone-else' });
+      });
+
+      await auth()(req, res, next);
+
+      expect(verifySpy).toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(401);
+      expect(next).not.toHaveBeenCalled();
     });
   });
 });

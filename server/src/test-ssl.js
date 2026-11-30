@@ -3,7 +3,7 @@ import 'dotenv/config';
 import { Pool } from 'pg';
 
 const pool = new Pool({
-  host:     'couponbook-instance-1.ch2ctwanaaas.us-east-1.rds.amazonaws.com',
+  host:     process.env.DB_HOST,
   port:     5432,
   user:     process.env.DB_USER,
   password: process.env.DB_PASS,

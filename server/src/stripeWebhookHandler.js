@@ -39,6 +39,10 @@ export async function handleWebhook(rawBody, signature) {
 
   console.log('💳  Webhook verified:', event.type, event.id);
 
+  // Idempotency: an event counts as a duplicate only once it has been
+  // processed successfully (processedAt set, no processingError). A failed or
+  // unfinished earlier attempt is reprocessed — every handler below is safe to
+  // run more than once for the same event.
   try {
     const [existingEvent] = await db
       .select()
@@ -46,21 +50,27 @@ export async function handleWebhook(rawBody, signature) {
       .where(eq(paymentEvent.eventId, event.id));
 
     if (existingEvent) {
-      console.log('💳  Event already processed, skipping:', event.id);
-      return { status: 200, body: { received: true, duplicate: true } };
+      if (existingEvent.processedAt && !existingEvent.processingError) {
+        console.log('💳  Event already processed, skipping:', event.id);
+        return { status: 200, body: { received: true, duplicate: true } };
+      }
+      console.log('💳  Retrying previously unprocessed/failed event:', event.id);
+    } else {
+      await db.insert(paymentEvent).values({
+        provider: 'stripe',
+        eventId: event.id,
+        eventType: event.type,
+        receivedAt: new Date().toISOString(),
+        payload: event.data.object,
+      });
     }
-
-    await db.insert(paymentEvent).values({
-      provider: 'stripe',
-      eventId: event.id,
-      eventType: event.type,
-      receivedAt: new Date().toISOString(),
-      payload: event.data.object,
-    });
   } catch (err) {
     if (err.code === '23505') {
-      console.log('💳  Event already exists (race condition), skipping:', event.id);
-      return { status: 200, body: { received: true, duplicate: true } };
+      // Another delivery of this event is being recorded right now. Ask Stripe
+      // to retry later; by then it is either processed (→ duplicate) or failed
+      // (→ reprocessed).
+      console.log('💳  Event is being processed concurrently, asking Stripe to retry:', event.id);
+      return { status: 409, body: { error: 'Event is already being processed' } };
     }
     throw err;
   }
@@ -68,8 +78,10 @@ export async function handleWebhook(rawBody, signature) {
   try {
     switch (event.type) {
       case 'checkout.session.completed':
+      case 'checkout.session.async_payment_succeeded':
         await handleCheckoutSessionCompleted(event);
         break;
+      case 'checkout.session.async_payment_failed':
       case 'checkout.session.expired':
         await handleCheckoutSessionExpired(event);
         break;
@@ -111,20 +123,32 @@ export async function handleWebhook(rawBody, signature) {
 
     await db
       .update(paymentEvent)
-      .set({ processedAt: new Date().toISOString() })
+      .set({ processedAt: new Date().toISOString(), processingError: null })
       .where(eq(paymentEvent.eventId, event.id));
   } catch (err) {
     console.error('💳  Error processing webhook event:', err);
-    await db
-      .update(paymentEvent)
-      .set({
-        processingError: err.message,
-        processedAt: new Date().toISOString(),
-      })
-      .where(eq(paymentEvent.eventId, event.id));
+    try {
+      await db
+        .update(paymentEvent)
+        .set({ processingError: err.message, processedAt: null })
+        .where(eq(paymentEvent.eventId, event.id));
+    } catch (recordErr) {
+      console.error('💳  Could not record webhook processing error:', recordErr);
+    }
+    // Non-2xx so Stripe retries the delivery (with backoff, for up to 3 days).
+    return { status: 500, body: { error: 'Webhook processing failed' } };
   }
 
   return { status: 200, body: { received: true } };
+}
+
+/**
+ * Checkout Sessions only grant access once money has actually moved.
+ * 'unpaid' happens for delayed payment methods (ACH, SEPA, …): Stripe sends
+ * checkout.session.async_payment_succeeded later, which routes back here.
+ */
+function isCheckoutSessionPaid(session) {
+  return session.payment_status === 'paid' || session.payment_status === 'no_payment_required';
 }
 
 async function handleCheckoutSessionCompleted(event) {
@@ -145,6 +169,14 @@ async function handleCheckoutSessionCompleted(event) {
 
   const checkoutType = session.metadata?.checkoutType || 'one_time';
   console.log('💳  Processing checkout.session.completed:', session.id, { checkoutType });
+
+  if (!isCheckoutSessionPaid(session)) {
+    console.log('💳  Checkout session not paid yet; waiting for async payment result:', {
+      sessionId: session.id,
+      paymentStatus: session.payment_status,
+    });
+    return;
+  }
 
   // For subscription checkouts, pull period dates from the subscription object
   let subscriptionFields = {};
@@ -212,6 +244,9 @@ async function handleCheckoutSessionCompleted(event) {
     return;
   }
 
+  // On a webhook retry the purchase may already be paid; don't re-send emails.
+  const wasAlreadyPaid = purchaseRow.status === 'paid';
+
   await db
     .update(purchase)
     .set({
@@ -234,7 +269,7 @@ async function handleCheckoutSessionCompleted(event) {
   await ensureFoodieGroupMembership(purchaseRow.userId, purchaseRow.groupId);
 
   // If this was a gift checkout, notify the recipient.
-  if (checkoutType === 'gift' && purchaseRow.giftedByUserId) {
+  if (checkoutType === 'gift' && purchaseRow.giftedByUserId && !wasAlreadyPaid) {
     try {
       const { sendGiftAccessNotificationEmail } = await import('./services/emailService.js');
       await sendGiftAccessNotificationEmail({
