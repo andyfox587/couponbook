@@ -37,6 +37,15 @@ if (process.env.AWS_REGION && process.env.AWS_REGION !== REGION) {
 }
 const EXPECTED_ISSUER = `https://cognito-idp.${REGION}.amazonaws.com/${process.env.COGNITO_USER_POOL_ID}`;
 
+// COGNITO_CLIENT_ID may hold several comma-separated app client ids.
+function cognitoClientIds() {
+  const ids = String(process.env.COGNITO_CLIENT_ID || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return ids.length ? ids : undefined;
+}
+
 function makeJwksClient(issuer) {
   return jwksRsa({ jwksUri: `${issuer}/.well-known/jwks.json` });
 }
@@ -62,7 +71,7 @@ router.post('/signup', async (req, res) => {
     console.log(`📦  signing up user in Cognito: ${email}`);
     const { UserSub } = await cognito.send(
       new SignUpCommand({
-        ClientId: process.env.COGNITO_CLIENT_ID,
+        ClientId: cognitoClientIds()?.[0],
         Username: email,
         Password: password,
         UserAttributes: attrs,
@@ -114,7 +123,7 @@ router.post('/login', async (req, res) => {
     const { AuthenticationResult } = await cognito.send(
       new InitiateAuthCommand({
         AuthFlow: 'USER_PASSWORD_AUTH',
-        ClientId: process.env.COGNITO_CLIENT_ID,
+        ClientId: cognitoClientIds()?.[0],
         AuthParameters: { USERNAME: email, PASSWORD: password },
       })
     );
@@ -186,7 +195,7 @@ router.post('/sync', async (req, res) => {
         {
           algorithms: ['RS256'],
           issuer: iss,
-          audience: process.env.COGNITO_CLIENT_ID,
+          audience: cognitoClientIds(),
         },
         (err, payload) => (err ? reject(err) : resolve(payload))
       )
@@ -194,6 +203,8 @@ router.post('/sync', async (req, res) => {
 
     const sub = decoded.sub;
     const email = decoded.email || decoded['cognito:username'] || '';
+    // Cognito emits a boolean; some federated IdP mappings emit the string.
+    const emailVerified = decoded.email_verified === true || decoded.email_verified === 'true';
     const preferredName =
       decoded.name ||
       [decoded.given_name, decoded.family_name].filter(Boolean).join(' ').trim() ||
@@ -223,6 +234,18 @@ router.post('/sync', async (req, res) => {
           .from(user)
           .where(eq(user.email, email))
           .limit(1);
+      }
+
+      if (existingByEmail[0] && !emailVerified) {
+        // Never hand an existing account to a token whose email the identity
+        // provider hasn't verified — anyone could otherwise claim it.
+        console.warn(
+          `📦  refusing to link sub=${sub} to existing user ${existingByEmail[0].id}: email not verified`
+        );
+        return res.status(403).json({
+          error: 'Please verify your email address before signing in to an existing account.',
+          code: 'EMAIL_NOT_VERIFIED',
+        });
       }
 
       if (existingByEmail[0]) {
@@ -267,7 +290,7 @@ router.post('/sync', async (req, res) => {
         !row.name || row.name === 'user' || /^user-[0-9a-f]{4,}$/i.test(row.name);
 
       const patch = {};
-      if (email && emailIsPlaceholder && email !== row.email) {
+      if (email && emailVerified && emailIsPlaceholder && email !== row.email) {
         // Respect the unique(email) constraint: only heal if no OTHER user owns
         // this email (else it's a pre-existing duplicate needing a manual merge).
         const [emailOwner] = await db
