@@ -5,8 +5,9 @@
 // orchestrates everything the admin used to do by hand:
 //   1. pending coupon submission  → the group admin's existing approval queue
 //   2. restaurant (merchant) record, with optional logo upload
-//   3. an invited account (Cognito temp password emailed) — or quiet adoption
-//      of an existing account with the same email
+//   3. an invited account (Cognito temp password emailed) — or, for an
+//      existing account with the same email, the submission is attached to it
+//      without changing that account's sign-in state
 //
 // The merchant may never sign in; everything still works. Safety on a public
 // endpoint: honeypot field, light per-IP rate limit, size-capped upload, and —
@@ -19,8 +20,6 @@ import {
   CognitoIdentityProviderClient,
   AdminCreateUserCommand,
   AdminGetUserCommand,
-  AdminConfirmSignUpCommand,
-  AdminUpdateUserAttributesCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import {
   upload,
@@ -67,7 +66,9 @@ router.post('/', upload.single('logo'), handleMulterError, async (req, res, next
     // Honeypot: hidden field real users never fill. Pretend success for bots.
     if ((b.company || '').trim() !== '') return res.status(200).json({ ok: true });
 
-    const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || 'unknown';
+    // x-real-ip is set by Vercel's edge; x-forwarded-for can carry
+    // client-supplied entries ahead of the real address.
+    const ip = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || 'unknown';
     if (rateLimited(ip)) {
       return res.status(429).json({ error: 'Too many submissions from this connection — please try again in an hour.' });
     }
@@ -157,19 +158,13 @@ router.post('/', upload.single('logo'), handleMulterError, async (req, res, next
       invited = true;
     } catch (err) {
       if (err?.name === 'UsernameExistsException') {
+        // Existing account: attach the submission to it, but leave its sign-in
+        // state alone. This form is public and the email is only typed, so it
+        // must not confirm a pending sign-up or mark an email as verified —
+        // that is for the email owner (verification code) or a super admin.
         const found = await cognito.send(new AdminGetUserCommand({ UserPoolId: POOL_ID, Username: email }));
         const attrs = Object.fromEntries((found.UserAttributes || []).map((a) => [a.Name, a.Value]));
         sub = attrs.sub;
-        if (found.UserStatus === 'UNCONFIRMED') {
-          await cognito.send(new AdminConfirmSignUpCommand({ UserPoolId: POOL_ID, Username: email }));
-        }
-        if (attrs.email_verified !== 'true') {
-          await cognito.send(new AdminUpdateUserAttributesCommand({
-            UserPoolId: POOL_ID,
-            Username: email,
-            UserAttributes: [{ Name: 'email_verified', Value: 'true' }],
-          }));
-        }
       } else if (err?.name === 'InvalidParameterException') {
         return fail(err.message);
       } else {
