@@ -332,6 +332,13 @@ async function runMigrations(pg) {
   ]) {
     await pg.exec(readFileSync(join(drizzleDir, file), 'utf-8'));
   }
+
+  // Columns that are in schema.ts but were added to the live database by hand
+  // (no migration file), so the test database matches the schema.
+  await pg.exec(`
+    ALTER TABLE merchant ADD COLUMN IF NOT EXISTS background_image_url varchar(500);
+    ALTER TABLE merchant ADD COLUMN IF NOT EXISTS instagram_url varchar(500);
+  `);
 }
 
 /**

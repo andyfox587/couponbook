@@ -241,7 +241,37 @@ router.put('/:id', auth(), resolveLocalUser, async (req, res, next) => {
       updates.backgroundImageUrl =
         raw === null || raw === '' ? null : String(raw).slice(0, 500);
     }
-    if (req.body.owner_id !== undefined) updates.ownerId = req.body.owner_id;
+    if (req.body.owner_id !== undefined) {
+      // Transferring ownership is limited to the current owner and super
+      // admins; merchant members (team admins) may edit everything else.
+      const [current] = await db
+        .select({ ownerId: merchant.ownerId })
+        .from(merchant)
+        .where(eq(merchant.id, req.params.id))
+        .limit(1);
+      if (!current) {
+        return res.status(404).json({ message: 'Merchant not found' });
+      }
+      const newOwnerId = req.body.owner_id;
+      if (newOwnerId !== current.ownerId) {
+        const isOwner = !!current.ownerId && current.ownerId === req.dbUser.id;
+        if (req.dbUser.role !== 'super_admin' && !isOwner) {
+          return res.status(403).json({ error: 'Forbidden: Only the merchant owner can transfer ownership' });
+        }
+        if (typeof newOwnerId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(newOwnerId)) {
+          return res.status(400).json({ error: 'owner_id must be a user id' });
+        }
+        const [newOwner] = await db
+          .select({ id: user.id })
+          .from(user)
+          .where(eq(user.id, newOwnerId))
+          .limit(1);
+        if (!newOwner) {
+          return res.status(400).json({ error: 'Invalid owner_id' });
+        }
+        updates.ownerId = newOwnerId;
+      }
+    }
     if (req.body.website_url !== undefined) {
       const raw = req.body.website_url;
       if (raw === null || raw === '') {

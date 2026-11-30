@@ -307,4 +307,56 @@ describe('Authorization Flows (API)', () => {
       expect(res.body.locked).toBe(false);
     }, TEST_TIMEOUT_MS);
   });
+
+  describe('PUT /api/v1/merchants/:id owner_id', () => {
+    async function seedMerchantWithMember() {
+      const owner = await seedHelpers.createUser(db, { cognitoSub: 'owner-sub' });
+      const member = await seedHelpers.createUser(db, { cognitoSub: 'member-sub' });
+      const m = await seedHelpers.createMerchant(db, owner.id);
+      const { merchantMembership } = await import('../../../server/src/schema.js');
+      await db.insert(merchantMembership).values({ merchantId: m.id, userId: member.id, addedByUserId: owner.id });
+      return { owner, member, m };
+    }
+
+    it('does not let a merchant member change the owner', async () => {
+      const { member, m } = await seedMerchantWithMember();
+      const res = await request(app)
+        .put(`/api/v1/merchants/${m.id}`)
+        .set('Authorization', 'Bearer member-sub')
+        .send({ owner_id: member.id });
+      expect(res.status).toBe(403);
+    }, TEST_TIMEOUT_MS);
+
+    it('lets a merchant member edit other fields, including echoing the current owner', async () => {
+      const { owner, m } = await seedMerchantWithMember();
+      const res = await request(app)
+        .put(`/api/v1/merchants/${m.id}`)
+        .set('Authorization', 'Bearer member-sub')
+        .send({ name: 'Renamed', owner_id: owner.id });
+      expect(res.status).toBe(200);
+      expect(res.body.name).toBe('Renamed');
+      expect(res.body.owner_id).toBe(owner.id);
+    }, TEST_TIMEOUT_MS);
+
+    it('lets the current owner transfer ownership to an existing user', async () => {
+      const { member, m } = await seedMerchantWithMember();
+      const res = await request(app)
+        .put(`/api/v1/merchants/${m.id}`)
+        .set('Authorization', 'Bearer owner-sub')
+        .send({ owner_id: member.id });
+      expect(res.status).toBe(200);
+      expect(res.body.owner_id).toBe(member.id);
+    }, TEST_TIMEOUT_MS);
+
+    it('rejects an unknown or malformed owner_id', async () => {
+      const { m } = await seedMerchantWithMember();
+      for (const owner_id of ['not-a-uuid', '00000000-0000-4000-8000-000000000000', null]) {
+        const res = await request(app)
+          .put(`/api/v1/merchants/${m.id}`)
+          .set('Authorization', 'Bearer owner-sub')
+          .send({ owner_id });
+        expect(res.status).toBe(400);
+      }
+    }, TEST_TIMEOUT_MS);
+  });
 });
