@@ -1,8 +1,8 @@
 /**
  * Seed three test users for QA, one per role tier:
- *   - customer            (areeya@ivalu8.com   / Customer1!)
- *   - merchant            (areeya+1@ivalu8.com / Merchant1!)
- *   - foodie_group_admin  (areeya+2@ivalu8.com / FoodieAdmin1!)
+ *   - customer            (areeya@ivalu8.com,   password from SEED_CUSTOMER_PASSWORD)
+ *   - merchant            (areeya+1@ivalu8.com, password from SEED_MERCHANT_PASSWORD)
+ *   - foodie_group_admin  (areeya+2@ivalu8.com, password from SEED_FOODIE_ADMIN_PASSWORD)
  *
  * For each, this script:
  *   1. Creates the AWS Cognito user (email_verified=true, suppresses welcome
@@ -34,6 +34,9 @@
  *   DB_PASS='<DB_PASS>' \
  *   DB_NAME=<DB_NAME> \
  *   COGNITO_USER_POOL_ID=<COGNITO_USER_POOL_ID> \
+ *   SEED_CUSTOMER_PASSWORD='<password>' \
+ *   SEED_MERCHANT_PASSWORD='<password>' \
+ *   SEED_FOODIE_ADMIN_PASSWORD='<password>' \
  *   AWS_REGION=us-east-1 \
  *   node scripts/seed-test-users.js
  *
@@ -59,7 +62,7 @@ import {
 } from '../server/src/schema.js';
 
 const DRY = process.argv.includes('--dry-run');
-const USER_POOL_ID = process.env.COGNITO_USER_POOL_ID || 'us-east-1_O1hbHZsSq';
+const USER_POOL_ID = process.env.COGNITO_USER_POOL_ID;
 const REGION = process.env.AWS_REGION || 'us-east-1';
 const CHAPEL_HILL_SLUG = 'chapel-hill';
 
@@ -67,7 +70,7 @@ const TEST_USERS = [
   {
     label: 'customer',
     email: 'areeya@ivalu8.com',
-    password: 'Customer1!',
+    password: process.env.SEED_CUSTOMER_PASSWORD,
     role: 'customer',
     name: 'Areeya (Test Customer)',
     extras: { prePaidGroup: CHAPEL_HILL_SLUG },
@@ -75,7 +78,7 @@ const TEST_USERS = [
   {
     label: 'merchant',
     email: 'areeya+1@ivalu8.com',
-    password: 'Merchant1!',
+    password: process.env.SEED_MERCHANT_PASSWORD,
     role: 'merchant',
     name: 'Areeya (Test Merchant)',
     extras: { merchantName: "Test Tester's Cafe" },
@@ -83,12 +86,29 @@ const TEST_USERS = [
   {
     label: 'foodie_group_admin',
     email: 'areeya+2@ivalu8.com',
-    password: 'FoodieAdmin1!',
+    password: process.env.SEED_FOODIE_ADMIN_PASSWORD,
     role: 'foodie_group_admin',
     name: 'Areeya (Test Foodie Admin)',
     extras: { groupAdminSlug: CHAPEL_HILL_SLUG },
   },
 ];
+
+// Passwords and the pool come from the environment so they never live in the
+// repository. Use strong, unique passwords: these accounts can sign in to
+// whichever environment the pool belongs to.
+if (!USER_POOL_ID) {
+  console.error('COGNITO_USER_POOL_ID is required.');
+  process.exit(1);
+}
+const missingPasswords = TEST_USERS.filter((u) => !u.password || u.password.length < 12);
+if (missingPasswords.length) {
+  console.error(
+    'Set a password of at least 12 characters for: ' +
+      missingPasswords.map((u) => u.label).join(', ') +
+      ' (SEED_CUSTOMER_PASSWORD, SEED_MERCHANT_PASSWORD, SEED_FOODIE_ADMIN_PASSWORD).'
+  );
+  process.exit(1);
+}
 
 const cognito = new CognitoIdentityProviderClient({ region: REGION });
 
