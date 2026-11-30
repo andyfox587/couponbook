@@ -46,6 +46,7 @@ const stripeMock = {
   },
   refunds: {
     create: vi.fn().mockResolvedValue({ id: 're_hardening', status: 'succeeded', charge: 'ch_hardening' }),
+    list: vi.fn().mockResolvedValue({ data: [] }),
   },
   subscriptions: { retrieve: vi.fn() },
   webhooks: {
@@ -98,6 +99,7 @@ describe('Payment / RSVP hardening', () => {
   beforeEach(async () => {
     stripeMock.checkout.sessions.create.mockClear();
     stripeMock.refunds.create.mockClear();
+    stripeMock.refunds.list.mockClear();
     await resetTestDb();
   }, HOOK_TIMEOUT_MS);
 
@@ -274,6 +276,102 @@ describe('Payment / RSVP hardening', () => {
 
       const refunds = await db.select().from(schema.eventRefund).where(eq(schema.eventRefund.eventOrderId, order.id));
       expect(refunds).toHaveLength(1);
+    }, TEST_TIMEOUT_MS);
+  });
+
+  describe('Refund retry', () => {
+    async function cancelWithFailingStripe() {
+      const { evt } = await paidEventFixture(db, {
+        startDatetime: new Date(Date.now() + 30 * 86400000).toISOString(),
+        endDatetime: new Date(Date.now() + 31 * 86400000).toISOString(),
+      });
+      const guest = await seedHelpers.createUser(db, { cognitoSub: 'retry-guest' });
+      const rsvp = await seedHelpers.createEventRsvp(db, evt.id, { userId: guest.id, status: 'going' });
+      const order = await seedHelpers.createEventOrder(db, evt, {
+        userId: guest.id,
+        rsvpId: rsvp.id,
+        amountCents: 2500,
+        status: 'paid',
+        stripeChargeId: 'ch_retry',
+      });
+
+      stripeMock.refunds.create.mockRejectedValueOnce(new Error('Stripe is down'));
+      const res = await request(app)
+        .post(`/api/v1/events/${evt.id}/rsvp/${rsvp.id}/cancel`)
+        .set('Authorization', 'Bearer retry-guest')
+        .send({});
+      expect(res.status).toBe(200);
+
+      const [refundRow] = await db.select().from(schema.eventRefund).where(eq(schema.eventRefund.eventOrderId, order.id));
+      // Backdate so the retry job (which skips very recent rows) picks it up.
+      await db.execute(sql`UPDATE event_refund SET updated_at = NOW() - INTERVAL '1 hour' WHERE id = ${refundRow.id}`);
+      return { order, rsvp, refundRow };
+    }
+
+    it('keeps a failed Stripe refund pending and the daily retry completes it', async () => {
+      const { retryPendingEventRefunds } = await import('../../../server/src/services/eventPaymentService.js');
+      const { order, rsvp, refundRow } = await cancelWithFailingStripe();
+
+      expect(refundRow.status).toBe('pending');
+      expect(refundRow.stripeRefundId).toBeNull();
+      expect(refundRow.amountCents).toBe(2500);
+      const [cancelledRsvp] = await db.select().from(schema.eventRsvp).where(eq(schema.eventRsvp.id, rsvp.id));
+      expect(cancelledRsvp.status).toBe('cancelled');
+
+      stripeMock.refunds.create.mockClear();
+      stripeMock.refunds.create.mockResolvedValueOnce({ id: 're_retried', status: 'succeeded', charge: 'ch_retry' });
+      const summary = await retryPendingEventRefunds({ database: db });
+      expect(summary.succeeded).toBe(1);
+      expect(stripeMock.refunds.list).toHaveBeenCalledWith({ charge: 'ch_retry', limit: 100 });
+      expect(stripeMock.refunds.create).toHaveBeenCalledTimes(1);
+      const [args, options] = stripeMock.refunds.create.mock.calls[0];
+      expect(args.metadata.event_refund_id).toBe(refundRow.id);
+      expect(options.idempotencyKey).toBe(`event-refund-retry:${refundRow.id}:1`);
+
+      const [after] = await db.select().from(schema.eventRefund).where(eq(schema.eventRefund.id, refundRow.id));
+      expect(after.status).toBe('succeeded');
+      expect(after.stripeRefundId).toBe('re_retried');
+      const [orderAfter] = await db.select().from(schema.eventOrder).where(eq(schema.eventOrder.id, order.id));
+      expect(orderAfter.status).toBe('refunded');
+      expect(orderAfter.refundedAmountCents).toBe(2500);
+
+      // Nothing left to retry.
+      const again = await retryPendingEventRefunds({ database: db });
+      expect(again.processed).toBe(0);
+    }, TEST_TIMEOUT_MS);
+
+    it('does not refund twice when Stripe already has the refund', async () => {
+      const { retryPendingEventRefunds } = await import('../../../server/src/services/eventPaymentService.js');
+      const { refundRow } = await cancelWithFailingStripe();
+
+      stripeMock.refunds.create.mockClear();
+      stripeMock.refunds.list.mockResolvedValueOnce({
+        data: [{ id: 're_existing', status: 'succeeded', charge: 'ch_retry', metadata: { event_refund_id: refundRow.id } }],
+      });
+      const summary = await retryPendingEventRefunds({ database: db });
+      expect(summary.succeeded).toBe(1);
+      expect(stripeMock.refunds.create).not.toHaveBeenCalled();
+      const [after] = await db.select().from(schema.eventRefund).where(eq(schema.eventRefund.id, refundRow.id));
+      expect(after.stripeRefundId).toBe('re_existing');
+    }, TEST_TIMEOUT_MS);
+
+    it('marks the refund failed after repeated retry failures', async () => {
+      const { retryPendingEventRefunds, EVENT_REFUND_MAX_RETRY_ATTEMPTS } = await import('../../../server/src/services/eventPaymentService.js');
+      const { refundRow } = await cancelWithFailingStripe();
+
+      stripeMock.refunds.create.mockRejectedValue(new Error('still down'));
+      try {
+        for (let i = 0; i < EVENT_REFUND_MAX_RETRY_ATTEMPTS; i += 1) {
+          await db.execute(sql`UPDATE event_refund SET updated_at = NOW() - INTERVAL '1 hour' WHERE id = ${refundRow.id}`);
+          await retryPendingEventRefunds({ database: db });
+        }
+      } finally {
+        stripeMock.refunds.create.mockReset();
+        stripeMock.refunds.create.mockResolvedValue({ id: 're_hardening', status: 'succeeded', charge: 'ch_hardening' });
+      }
+      const [after] = await db.select().from(schema.eventRefund).where(eq(schema.eventRefund.id, refundRow.id));
+      expect(after.status).toBe('failed');
+      expect(after.failureReason).toMatch(/retries exhausted/);
     }, TEST_TIMEOUT_MS);
   });
 

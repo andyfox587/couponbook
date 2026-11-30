@@ -6,6 +6,7 @@ import express from 'express';
 import { db } from '../db.js';
 import * as schema from '../schema.js';
 import { and, eq, isNull, sql } from 'drizzle-orm';
+import { retryPendingEventRefunds } from '../services/eventPaymentService.js';
 
 const router = express.Router();
 
@@ -72,13 +73,28 @@ async function runRenewalReminderJob() {
   return { processed: upcomingRenewals.length, sent, errors };
 }
 
+// The daily cron also retries event ticket refunds whose Stripe request
+// failed when the RSVP/event was cancelled. It rides on the existing daily
+// schedule rather than adding another Vercel cron job.
+async function runDailyJobs() {
+  const result = await runRenewalReminderJob();
+  try {
+    result.eventRefundRetries = await retryPendingEventRefunds();
+    console.log('📦  cron: event refund retries', result.eventRefundRetries);
+  } catch (err) {
+    console.error('📦  cron: event refund retry job failed', err);
+    result.eventRefundRetries = { error: err.message };
+  }
+  return result;
+}
+
 // POST /api/v1/cron/renewal-reminders — Vercel Cron daily trigger
 // Legacy path kept as an alias: POST /api/v1/admin/cron/renewal-reminders
 // is served via this same router mounted under /api/v1 in app.js.
 router.post('/renewal-reminders', requireCronSecret, async (req, res, next) => {
   console.log('📦  POST /api/v1/cron/renewal-reminders');
   try {
-    const result = await runRenewalReminderJob();
+    const result = await runDailyJobs();
     res.json(result);
   } catch (err) {
     console.error('📦  error in POST /cron/renewal-reminders', err);
@@ -90,7 +106,7 @@ router.post('/renewal-reminders', requireCronSecret, async (req, res, next) => {
 router.get('/renewal-reminders', requireCronSecret, async (req, res, next) => {
   console.log('📦  GET /api/v1/cron/renewal-reminders');
   try {
-    const result = await runRenewalReminderJob();
+    const result = await runDailyJobs();
     res.json(result);
   } catch (err) {
     console.error('📦  error in GET /cron/renewal-reminders', err);

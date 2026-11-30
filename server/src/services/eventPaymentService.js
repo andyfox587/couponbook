@@ -1032,36 +1032,11 @@ export async function createEventRefundForOrder({
     return refundRow;
   }
 
-  if (!stripe) {
-    const error = new Error('Stripe is not configured');
-    error.status = 503;
-    throw error;
-  }
-
-  const refundArgs = {
-    amount: amountCents,
-    reason: reason === 'event_cancelled' ? 'requested_by_customer' : 'requested_by_customer',
-    metadata: {
-      payment_type: 'event_ticket',
-      event_order_id: order.id,
-      event_id: order.eventId,
-      refund_policy_version: order.refundPolicyVersion || EVENT_REFUND_POLICY_VERSION,
-      policy_window: policyWindow,
-    },
-  };
-  if (order.stripeChargeId) refundArgs.charge = order.stripeChargeId;
-  else refundArgs.payment_intent = order.stripePaymentIntentId;
-
-  // Same order + same already-refunded amount → same key, so a duplicate
-  // request (double click, concurrent cancel, retry) can never refund twice.
-  const idempotencyKey = `event-order-refund:${order.id}:${Number(order.refundedAmountCents || 0)}`;
-  const stripeRefund = await stripe.refunds.create(refundArgs, { idempotencyKey });
-  const refundStatus = stripeRefund.status === 'succeeded'
-    ? 'succeeded'
-    : stripeRefund.status === 'failed'
-      ? 'failed'
-      : 'pending';
-  const [refundRow] = await database
+  // Record the refund before asking Stripe for it. If the Stripe call fails
+  // (outage, network error, misconfiguration) the row stays 'pending' with no
+  // stripeRefundId and the daily cron retries it (retryPendingEventRefunds),
+  // so a cancellation that has already been committed is never left unpaid.
+  const [pendingRow] = await database
     .insert(eventRefund)
     .values({
       eventOrderId: order.id,
@@ -1072,19 +1047,83 @@ export async function createEventRefundForOrder({
       reason,
       policyWindow,
       refundPolicyVersion: order.refundPolicyVersion || EVENT_REFUND_POLICY_VERSION,
+      status: 'pending',
+      requestedByUserId,
+      requestedByRole,
+      metadata,
+    })
+    .returning();
+
+  // Same order + same already-refunded amount → same key, so a duplicate
+  // request (double click, concurrent cancel, retry) can never refund twice.
+  const idempotencyKey = `event-order-refund:${order.id}:${Number(order.refundedAmountCents || 0)}`;
+  try {
+    const stripeRefund = await requestStripeRefund({ order, refundRow: pendingRow, idempotencyKey });
+    return await applyStripeRefundResult({ database, refundRow: pendingRow, order, stripeRefund });
+  } catch (err) {
+    console.error('💳  Stripe refund request failed; queued for retry:', {
+      eventOrderId: order.id,
+      eventRefundId: pendingRow.id,
+      error: err?.message,
+    });
+    const [queuedRow] = await database
+      .update(eventRefund)
+      .set({
+        failureReason: `Refund request failed, will retry: ${String(err?.message || err).slice(0, 500)}`,
+        updatedAt: nowIso(),
+      })
+      .where(eq(eventRefund.id, pendingRow.id))
+      .returning();
+    return queuedRow || pendingRow;
+  }
+}
+
+async function requestStripeRefund({ order, refundRow, idempotencyKey }) {
+  if (!stripe) {
+    const error = new Error('Stripe is not configured');
+    error.status = 503;
+    throw error;
+  }
+
+  const refundArgs = {
+    amount: refundRow.amountCents,
+    reason: 'requested_by_customer',
+    metadata: {
+      payment_type: 'event_ticket',
+      event_order_id: order.id,
+      event_refund_id: refundRow.id,
+      event_id: order.eventId,
+      refund_policy_version: refundRow.refundPolicyVersion,
+      policy_window: refundRow.policyWindow,
+    },
+  };
+  if (order.stripeChargeId) refundArgs.charge = order.stripeChargeId;
+  else refundArgs.payment_intent = order.stripePaymentIntentId;
+
+  return stripe.refunds.create(refundArgs, { idempotencyKey });
+}
+
+async function applyStripeRefundResult({ database, refundRow, order, stripeRefund }) {
+  const refundStatus = stripeRefund.status === 'succeeded'
+    ? 'succeeded'
+    : stripeRefund.status === 'failed' || stripeRefund.status === 'canceled'
+      ? 'failed'
+      : 'pending';
+  const [updatedRow] = await database
+    .update(eventRefund)
+    .set({
       status: refundStatus,
       stripeRefundId: stripeRefund.id,
       stripeChargeId: stripeRefund.charge || order.stripeChargeId || null,
       failureReason: stripeRefund.failure_reason || null,
-      requestedByUserId,
-      requestedByRole,
-      metadata,
       processedAt: nowIso(),
+      updatedAt: nowIso(),
     })
+    .where(eq(eventRefund.id, refundRow.id))
     .returning();
 
   if (refundStatus === 'succeeded') {
-    const refundedTotal = Number(order.refundedAmountCents || 0) + amountCents;
+    const refundedTotal = Number(order.refundedAmountCents || 0) + refundRow.amountCents;
     await database
       .update(eventOrder)
       .set({
@@ -1096,7 +1135,86 @@ export async function createEventRefundForOrder({
       .where(eq(eventOrder.id, order.id));
   }
 
-  return refundRow;
+  return updatedRow || refundRow;
+}
+
+export const EVENT_REFUND_MAX_RETRY_ATTEMPTS = 5;
+
+/**
+ * Retries refunds whose Stripe request never went through (status 'pending',
+ * no stripeRefundId). Run from the daily cron. Before re-requesting, it looks
+ * for a Stripe refund already tagged with this row's id, so a request that
+ * succeeded at Stripe but whose response was lost is never refunded twice.
+ */
+export async function retryPendingEventRefunds({ database = defaultDb, olderThanMinutes = 10, now = new Date() } = {}) {
+  const cutoff = new Date(now.getTime() - olderThanMinutes * 60 * 1000).toISOString();
+  const rows = await database
+    .select()
+    .from(eventRefund)
+    .where(and(
+      eq(eventRefund.status, 'pending'),
+      isNull(eventRefund.stripeRefundId),
+      sql`${eventRefund.amountCents} > 0`,
+      sql`${eventRefund.updatedAt} < ${cutoff}`,
+    ));
+
+  const summary = { processed: rows.length, succeeded: 0, pending: 0, failed: 0, errors: 0 };
+  for (const row of rows) {
+    // Claim the row so overlapping cron runs don't both retry it.
+    const [claimed] = await database
+      .update(eventRefund)
+      .set({ updatedAt: nowIso() })
+      .where(and(
+        eq(eventRefund.id, row.id),
+        eq(eventRefund.status, 'pending'),
+        isNull(eventRefund.stripeRefundId),
+        eq(eventRefund.updatedAt, row.updatedAt),
+      ))
+      .returning();
+    if (!claimed) continue;
+
+    const attempts = Number(row.metadata?.retryAttempts || 0) + 1;
+    try {
+      const [order] = await database
+        .select()
+        .from(eventOrder)
+        .where(eq(eventOrder.id, row.eventOrderId))
+        .limit(1);
+      if (!order) throw new Error('Event order not found');
+      if (!stripe) throw new Error('Stripe is not configured');
+
+      const listArgs = order.stripeChargeId
+        ? { charge: order.stripeChargeId, limit: 100 }
+        : { payment_intent: order.stripePaymentIntentId, limit: 100 };
+      const existing = await stripe.refunds.list(listArgs);
+      let stripeRefund = (existing?.data || []).find((r) => r?.metadata?.event_refund_id === row.id
+        && r.status !== 'failed' && r.status !== 'canceled');
+      if (!stripeRefund) {
+        stripeRefund = await requestStripeRefund({
+          order,
+          refundRow: row,
+          idempotencyKey: `event-refund-retry:${row.id}:${attempts}`,
+        });
+      }
+      const updated = await applyStripeRefundResult({ database, refundRow: row, order, stripeRefund });
+      summary[updated.status === 'succeeded' ? 'succeeded' : updated.status === 'failed' ? 'failed' : 'pending'] += 1;
+    } catch (err) {
+      const giveUp = attempts >= EVENT_REFUND_MAX_RETRY_ATTEMPTS;
+      console.error(`💳  Refund retry ${attempts} failed for event_refund ${row.id}${giveUp ? ' — giving up, needs manual refund' : ''}:`, err?.message);
+      await database
+        .update(eventRefund)
+        .set({
+          status: giveUp ? 'failed' : 'pending',
+          failureReason: `${giveUp ? 'Refund retries exhausted' : 'Refund retry failed'}: ${String(err?.message || err).slice(0, 500)}`,
+          metadata: { ...(row.metadata || {}), retryAttempts: attempts },
+          updatedAt: nowIso(),
+        })
+        .where(eq(eventRefund.id, row.id));
+      summary.errors += 1;
+      if (giveUp) summary.failed += 1;
+    }
+  }
+  return summary;
 }
 
 export const EVENT_CREDIT_VALIDITY_MONTHS = 12;
