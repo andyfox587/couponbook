@@ -64,4 +64,40 @@ describe('db.js TLS', () => {
       await mod.pool.end();
     });
   });
+
+  it('ignores PG_SSL_ALLOW_NO_CA in production', async () => {
+    await withEnv({ NODE_ENV: 'production', DB_HOST: 'db.example.com', PG_SSL_ALLOW_NO_CA: '1' }, async () => {
+      await expect(importDbWithNoCaFiles()).rejects.toThrow(/refusing to connect without TLS/);
+    });
+  });
+
+  it('ignores PG_SSL_ALLOW_NO_CA on a Vercel preview deployment', async () => {
+    await withEnv({ NODE_ENV: 'development', VERCEL_ENV: 'preview', DB_HOST: 'db.example.com', PG_SSL_ALLOW_NO_CA: '1' }, async () => {
+      await expect(importDbWithNoCaFiles()).rejects.toThrow(/refusing to connect without TLS/);
+    });
+  });
+
+  it('honours PG_SSL_ALLOW_NO_CA in development', async () => {
+    await withEnv({ NODE_ENV: 'development', DB_HOST: 'db.example.com', PG_SSL_ALLOW_NO_CA: '1' }, async () => {
+      const mod = await importDbWithNoCaFiles();
+      expect(mod.pool.options.ssl.rejectUnauthorized).toBe(false);
+      await mod.pool.end();
+    });
+  });
+
+  it('connects with DATABASE_URL alone and strips ssl params from it', async () => {
+    await withEnv({
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgres://u:p%40ss@db.example.com:5432/app?sslmode=require&application_name=web&sslrootcert=/x.pem',
+      PG_CA_CERT: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----',
+    }, async () => {
+      const mod = await importDbWithNoCaFiles();
+      const cs = mod.pool.options.connectionString;
+      expect(cs).not.toMatch(/sslmode|sslrootcert/);
+      expect(cs).toContain('application_name=web');
+      expect(cs).toContain('u:p%40ss@db.example.com:5432/app');
+      expect(mod.pool.options.ssl.rejectUnauthorized).toBe(true);
+      await mod.pool.end();
+    });
+  });
 });
