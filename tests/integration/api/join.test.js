@@ -51,7 +51,7 @@ describe('POST /api/v1/join', () => {
 
   beforeAll(async () => {
     process.env.COGNITO_USER_POOL_ID = process.env.COGNITO_USER_POOL_ID || 'us-east-1_testpool';
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
     db = await getTestDb();
     const joinRouter = (await import('../../../server/src/routes/join.js')).default;
     app = express();
