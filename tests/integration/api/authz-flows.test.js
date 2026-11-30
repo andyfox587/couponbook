@@ -201,7 +201,7 @@ describe('Authorization Flows (API)', () => {
       expect(res.status).toBe(403);
     }, TEST_TIMEOUT_MS);
 
-    it('returns 201 when creating coupon for owned merchant', async () => {
+    it('returns 403 when a merchant owner creates a coupon directly into a group they do not administer', async () => {
       const group = await seedHelpers.createFoodieGroup(db);
       const user1 = await seedHelpers.createUser(db, { cognitoSub: 'user1-sub' });
       const merchant1 = await seedHelpers.createMerchant(db, user1.id);
@@ -219,7 +219,92 @@ describe('Authorization Flows (API)', () => {
           expires_at: new Date(Date.now() + 86400000).toISOString(),
         });
 
+      expect(res.status).toBe(403);
+    }, TEST_TIMEOUT_MS);
+
+    it('returns 201 when a group admin creates a coupon in their group', async () => {
+      const group = await seedHelpers.createFoodieGroup(db);
+      const admin = await seedHelpers.createUser(db, { cognitoSub: 'group-admin-sub' });
+      await seedHelpers.createMembership(db, admin.id, group.id, { role: 'foodie_group_admin' });
+      const merchantOwner = await seedHelpers.createUser(db, { cognitoSub: 'owner-sub' });
+      const merchant1 = await seedHelpers.createMerchant(db, merchantOwner.id);
+
+      const res = await request(app)
+        .post('/api/v1/coupons')
+        .set('Authorization', 'Bearer group-admin-sub')
+        .send({
+          title: 'New Coupon',
+          coupon_type: 'percent',
+          discount_value: 10,
+          merchant_id: merchant1.id,
+          group_id: group.id,
+          valid_from: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 86400000).toISOString(),
+        });
+
       expect(res.status).toBe(201);
+    }, TEST_TIMEOUT_MS);
+
+    it('returns 400 for a missing or unknown group_id', async () => {
+      const admin = await seedHelpers.createUser(db, { cognitoSub: 'sa-sub', role: 'super_admin' });
+      const merchant1 = await seedHelpers.createMerchant(db, admin.id);
+
+      const missing = await request(app)
+        .post('/api/v1/coupons')
+        .set('Authorization', 'Bearer sa-sub')
+        .send({ title: 'X', coupon_type: 'percent', discount_value: 10, merchant_id: merchant1.id });
+      expect(missing.status).toBe(400);
+
+      const unknown = await request(app)
+        .post('/api/v1/coupons')
+        .set('Authorization', 'Bearer sa-sub')
+        .send({
+          title: 'X',
+          coupon_type: 'percent',
+          discount_value: 10,
+          merchant_id: merchant1.id,
+          group_id: '00000000-0000-0000-0000-000000000000',
+        });
+      expect(unknown.status).toBe(400);
+    }, TEST_TIMEOUT_MS);
+  });
+
+  describe('PATCH /api/v1/coupons/:id locked', () => {
+    it('does not let a merchant owner unlock their coupon', async () => {
+      const group = await seedHelpers.createFoodieGroup(db);
+      const owner = await seedHelpers.createUser(db, { cognitoSub: 'owner-sub' });
+      const merchant1 = await seedHelpers.createMerchant(db, owner.id);
+      const coupon = await seedHelpers.createCoupon(db, group.id, merchant1.id, { locked: true });
+
+      const res = await request(app)
+        .patch(`/api/v1/coupons/${coupon.id}`)
+        .set('Authorization', 'Bearer owner-sub')
+        .send({ locked: false });
+      expect(res.status).toBe(403);
+
+      // Echoing the unchanged value back (edit forms do this) is fine.
+      const ok = await request(app)
+        .patch(`/api/v1/coupons/${coupon.id}`)
+        .set('Authorization', 'Bearer owner-sub')
+        .send({ locked: true, title: 'Renamed' });
+      expect(ok.status).toBe(200);
+      expect(ok.body.locked).toBe(true);
+      expect(ok.body.title).toBe('Renamed');
+    }, TEST_TIMEOUT_MS);
+
+    it('lets a super admin change locked', async () => {
+      const group = await seedHelpers.createFoodieGroup(db);
+      await seedHelpers.createUser(db, { cognitoSub: 'group-admin-sub', role: 'super_admin' });
+      const owner = await seedHelpers.createUser(db, { cognitoSub: 'owner-sub' });
+      const merchant1 = await seedHelpers.createMerchant(db, owner.id);
+      const coupon = await seedHelpers.createCoupon(db, group.id, merchant1.id, { locked: true });
+
+      const res = await request(app)
+        .patch(`/api/v1/coupons/${coupon.id}`)
+        .set('Authorization', 'Bearer group-admin-sub')
+        .send({ locked: false });
+      expect(res.status).toBe(200);
+      expect(res.body.locked).toBe(false);
     }, TEST_TIMEOUT_MS);
   });
 });

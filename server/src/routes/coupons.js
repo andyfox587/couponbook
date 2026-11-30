@@ -4,7 +4,7 @@ import { db } from '../db.js';
 import { coupon, merchant, foodieGroup, couponRedemption, user } from '../schema.js';
 import { eq, and, inArray, sql, isNull, ilike, or, asc, desc } from 'drizzle-orm';
 import auth from '../middleware/auth.js'; // auth() verifies Cognito token and sets req.user
-import { resolveLocalUser, canManageMerchant, canManageCoupon, hasEntitlement } from '../authz/index.js';
+import { resolveLocalUser, canManageCoupon, canManageGroup, hasEntitlement } from '../authz/index.js';
 import { getMerchantRedemptionOverview } from '../redemptionAnalytics.js';
 
 const router = express.Router();
@@ -225,11 +225,34 @@ router.post('/', auth(), resolveLocalUser, async (req, res, next) => {
     if (!merchant_id) {
       return res.status(400).json({ error: 'merchant_id is required' });
     }
+    if (!group_id) {
+      return res.status(400).json({ error: 'group_id is required' });
+    }
 
-    // 🔐 Authz: super admin OR merchant owner
-    const allowed = await canManageMerchant(req.dbUser, merchant_id);
+    // 🔐 Authz: coupons are published into a foodie group's book, so direct
+    // creation is limited to super admins and that group's admins. Merchants
+    // go through /coupon-submissions, which a group admin reviews.
+    const allowed = await canManageGroup(req.dbUser, group_id);
     if (!allowed) {
-      return res.status(403).json({ error: 'Forbidden: You do not own this merchant' });
+      return res.status(403).json({ error: 'Forbidden: Only admins of this group can add coupons directly. Submit the coupon for review instead.' });
+    }
+
+    const [targetGroup] = await db
+      .select({ id: foodieGroup.id })
+      .from(foodieGroup)
+      .where(eq(foodieGroup.id, group_id))
+      .limit(1);
+    if (!targetGroup) {
+      return res.status(400).json({ error: 'Invalid group_id' });
+    }
+
+    const [targetMerchant] = await db
+      .select({ id: merchant.id })
+      .from(merchant)
+      .where(and(eq(merchant.id, merchant_id), isNull(merchant.deletedAt)))
+      .limit(1);
+    if (!targetMerchant) {
+      return res.status(400).json({ error: 'Invalid merchant_id' });
     }
 
     const [newCoupon] = await db
@@ -613,6 +636,22 @@ router.patch('/:id', auth(), resolveLocalUser, async (req, res, next) => {
           value = Number(value);
         }
         updates[schemaKey] = value;
+      }
+    }
+
+    // `locked` decides whether a coupon is behind the paid book, which is the
+    // group's call — not the merchant's.
+    if (updates.locked !== undefined) {
+      updates.locked = updates.locked === true || updates.locked === 'true';
+      const [existingCoupon] = await db
+        .select({ groupId: coupon.groupId, locked: coupon.locked })
+        .from(coupon)
+        .where(eq(coupon.id, couponId))
+        .limit(1);
+      if (existingCoupon && existingCoupon.locked === updates.locked) {
+        delete updates.locked; // unchanged value echoed back by an edit form
+      } else if (!existingCoupon || !(await canManageGroup(req.dbUser, existingCoupon.groupId))) {
+        return res.status(403).json({ error: 'Forbidden: Only group admins can change whether a coupon is locked' });
       }
     }
 
