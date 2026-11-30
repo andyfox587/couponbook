@@ -102,8 +102,24 @@ function resolveSsl() {
     return { rejectUnauthorized: false, minVersion: 'TLSv1.2', servername: process.env.DB_HOST || undefined };
   }
 
-  console.warn('⚠️  No CA found. Proceeding without SSL (not recommended).');
+  // Fail closed in production: never silently connect to the database
+  // without TLS. Provide a CA via PG_CA_CERT / PG_SSL_CA / PG_CA_FILE or ship
+  // one of the bundles listed above.
+  if (isProductionRuntime()) {
+    throw new Error(
+      'No database CA certificate found; refusing to connect without TLS in production. ' +
+      'Set PG_CA_CERT (inline PEM) or PG_CA_FILE, or include server/certs/us-east-1-bundle.pem.'
+    );
+  }
+
+  console.warn('⚠️  No CA found. Proceeding without SSL (non-production only).');
   return undefined;
+}
+
+function isProductionRuntime() {
+  return process.env.NODE_ENV === 'production'
+    || process.env.VERCEL_ENV === 'production'
+    || process.env.VERCEL_ENV === 'preview';
 }
 
 
